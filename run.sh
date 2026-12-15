@@ -20,6 +20,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="$SCRIPT_DIR/video_transcriber.py"
 SETUP="$SCRIPT_DIR/setup.py"
 
+# 0. explicit interpreter via env AVTT_PYTHON (optional)
+if [ -n "${AVTT_PYTHON:-}" ] && [ -x "$AVTT_PYTHON" ]; then
+  exec "$AVTT_PYTHON" "$SCRIPT" "$@"
+fi
+
 # 1. known avtt paths (customize if yours differs)
 for AVTT_PY in \
     "$HOME/anaconda3/envs/avtt/bin/python" \

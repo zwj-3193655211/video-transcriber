@@ -60,7 +60,7 @@
     "disk_space": "0 for cloud ASR; ~1.1GB for local FunASR models",
     "system_tools": [
       "ffmpeg (for local video/audio processing)",
-      "yt-dlp (optional Bilibili fallback)"
+      "yt-dlp (optional fallback for Bilibili/Douyin/generic sites)"
     ],
     "memory": "~2GB RAM recommended (local mode)",
     "network": true

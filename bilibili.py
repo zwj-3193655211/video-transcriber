@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import subprocess
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 from urllib.error import HTTPError, URLError
@@ -113,35 +114,50 @@ def parse_url(text: str) -> Optional[str]:
 
 def _download_with_ytdlp(url: str, output_dir: str,
                          log: Callable[[str], None]) -> Optional[Dict[str, Any]]:
-    """直连失败时用 yt-dlp 下载纯音频（ba/b）。未安装 yt-dlp 则返回 None。"""
+    """直连失败时用 yt-dlp 下载纯音频（ba/b）。未安装 yt-dlp 则返回 None。
+
+    产物先落到独立临时子目录再移出，避免把缓存目录里上一次的旧音频误当成本次结果。
+    """
     yt = shutil.which("yt-dlp")
     if not yt:
         return None
     log("⚠️ 切换 yt-dlp 兜底...")
     out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    tmp = out / f".ytdlp-{uuid.uuid4().hex[:8]}"
+    tmp.mkdir(parents=True, exist_ok=True)
     try:
         cmd = [yt, "--no-playlist", "-f", "ba/b",
-               "-o", str(out / "%(title)s.%(ext)s"), url]
+               "-o", str(tmp / "%(title)s.%(ext)s"), url]
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
         if r.returncode != 0:
             log(f"yt-dlp 失败：{(r.stderr or '')[-200:]}")
             return None
+        files = [f for f in tmp.iterdir()
+                 if f.is_file() and f.suffix.lower() in (".m4a", ".mp3", ".webm", ".aac")]
+        if not files:
+            return None
+        src = max(files, key=lambda x: x.stat().st_size)
+        target = out / src.name
+        if target.exists():
+            target.unlink()
+        shutil.move(str(src), str(target))
+        log(f"✅ yt-dlp 下载完成：{target.name}")
+        return {"title": _safe_filename(target.stem), "audio_path": str(target),
+                "bv_id": extract_bv(url) or ""}
     except Exception as e:
         log(f"yt-dlp 异常：{e}")
         return None
-    files = [f for f in out.iterdir() if f.suffix.lower() in (".m4a", ".mp3", ".webm", ".aac")]
-    if not files:
-        return None
-    f = max(files, key=lambda x: x.stat().st_mtime)
-    log(f"✅ yt-dlp 下载完成：{f.name}")
-    return {"title": _safe_filename(f.stem), "audio_path": str(f), "bv_id": extract_bv(url) or ""}
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 # ==================== 主流程 ====================
 
 def get_audio(url: str, output_dir: str,
               log: Callable[[str], None] = lambda *_: None,
-              custom_cookie: str = "") -> Optional[Dict[str, Any]]:
+              custom_cookie: str = "",
+              audio_key: str = "") -> Optional[Dict[str, Any]]:
     """
     下载 B 站视频音频到 output_dir（直连优先，yt-dlp 兜底）
 
@@ -217,6 +233,12 @@ def get_audio(url: str, output_dir: str,
     if cookie:
         headers["Cookie"] = cookie
 
+    # 已缓存过音频（key 由 BV 号决定）→ 直接复用，不再重复下载
+    out_path = Path(output_dir) / f"{audio_key or title}.m4a"
+    if out_path.exists() and out_path.stat().st_size > 0:
+        log(f"♻️ 复用已缓存音频：{out_path.name}")
+        return {"title": title, "audio_path": str(out_path), "bv_id": bv}
+
     # 下载音频（重试 3 次）
     content: Optional[bytes] = None
     for attempt in range(3):
@@ -234,12 +256,7 @@ def get_audio(url: str, output_dir: str,
         log("❌ 音频下载失败")
         return None
 
-    # 保存（重名自增）
-    out_path = Path(output_dir) / f"{title}.m4a"
-    counter = 1
-    while out_path.exists():
-        out_path = Path(output_dir) / f"{title}_{counter}.m4a"
-        counter += 1
+    # 保存（文件名优先用稳定 key，避免同一视频反复转写产生 _1/_2 副本）
     out_path.write_bytes(content)
     log(f"✅ 音频已下载：{out_path.name} ({len(content) / 1024 / 1024:.1f} MB)")
 

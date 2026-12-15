@@ -55,7 +55,7 @@ run.bat "D:\audios\interview.wav"
 | **B. 云端 SiliconFlow** | 无 GPU 新用户 | 免费 API key（siliconflow.cn 注册） | ~1 分钟 |
 | **C. 自动（默认）** | 大多数用户 | 本地模型优先，没模型但有 key 走云端 | 自动 |
 
-- **路径 B**：`set SILICONFLOW_API_KEY=sk-xxx`（或填 config.json 的 `siliconflow_api_key`），立即可用——**不需要下载模型、不需要装 funasr/torch**，纯 Python 标准库
+- **路径 B**：`set ASR_API_KEY=sk-xxx`（或填 config.json 的 `asr_api_key`；旧字段 `siliconflow_api_key` 仍兼容），立即可用——**不需要下载模型、不需要装 funasr/torch**，纯 Python 标准库
 - **连 Python 都没有？** `run.bat` / `run.sh` 会自动安装 uv，uv 自动下载所需 Python 版本和依赖，全程无感
 - 如果你已有 avtt / 任意 conda 环境（funasr + torch 已装），走路径 A，0 安装
 
@@ -64,11 +64,15 @@ run.bat "D:\audios\interview.wav"
 如果你有 AI-VedioToText 项目的 **avtt conda 环境**（funasr + GPU torch + modelscope 全有），run.bat / run.sh 会自动检测并直接复用，**不装任何东西**：
 
 ```bash
-run.bat --setup           # 自动复用 D:\Desktop_Archive\AI-VedioToText\model，不重复下载
+# 可选：显式指定已有模型目录 / 解释器，不设则自动探测
+set AVTT_MODEL_ROOT=D:\path\to\AI-VedioToText\model
+set AVTT_PYTHON=D:\path\to\envs\avtt\python.exe
+
+run.bat --setup           # 已有模型则直接复用，不重复下载
 run.bat "BV1xx411c7mD"
 ```
 
-模型目录在 `D:\tools\Anaconda3\envs\avtt` 之外也可用 `setup_check.py --model-root <目录>` 指定任意已有模型目录复用。
+模型目录不在 avtt 环境内时，也可用 `setup_check.py --model-root <目录>` 指定任意已有模型目录复用。
 
 ## ASR 后端说明
 
@@ -126,36 +130,39 @@ B 站下载已纯标准库化（urllib），直连失败自动降级 **yt-dlp** 
 ```python
 import video_transcriber
 
-result = video_transcriber.run("BV1xx411c7mD")       # 模型缺失时自动下载
+result = video_transcriber.run("BV1xx411c7mD")       # 模型缺失时自动下载；长文本默认只回预览
+video_transcriber.run("BV1xx411c7mD", include_transcript=True)   # 要完整全文
+video_transcriber.run("BV1xx411c7mD", include_transcript=True, include_segments=True)
 video_transcriber.check_status()                     # 模型/缓存/ffmpeg 状态
 video_transcriber.initialize()                       # 手动下载模型
 video_transcriber.setup()                            # 一键安装向导
 video_transcriber.clear_cache()
 ```
 
-`run()` 返回 JSON：
+`run()` 返回 JSON（长文本自动截断；同一输入二次调用命中缓存，带 `"cached": true`）：
 
 ```json
 {
   "status": "success",
   "type": "bilibili",
   "title": "视频标题",
-  "transcription": "全文（带标点）",
-  "transcription_path": "<cache>/text/视频标题.txt",
-  "segments": [
-    {"start": 0.0, "end": 4.2, "text": "第一句话。"},
-    {"start": 4.2, "end": 9.1, "text": "第二句话？"}
-  ],
+  "transcription": "前 1200 字",
+  "transcription_chars": 8642,
+  "transcription_path": "<cache>/text/ab12cd34-视频标题.txt",
+  "result_path": "<cache>/text/<key>.json",
+  "segments_count": 214,
   "duration": 930.5,
   "bv_id": "BV1xx411c7mD",
   "url": "https://...",
+  "truncated": true,
+  "hint": "全文 8642 字，此处只返回前 1200 字；完整文本见 transcription_path，或传 include_transcript=True",
   "_skill": {"name": "video-transcriber", "version": "3.0.0"}
 }
 ```
 
 ## 配置
 
-`config.json` 首次运行自动生成（skill 根目录）：
+`config.json` 由 `python setup.py` 生成（skill 根目录）；没有该文件时按内置默认值运行：
 
 ```json
 {
@@ -169,6 +176,7 @@ video_transcriber.clear_cache()
   "asr_api_key": "",
   "asr_model": "FunAudioLLM/SenseVoiceSmall",
   "asr_verbose_json": false,
+  "asr_max_minutes": 60,
   "model_root": "<skill>/model",
   "cache_dir": "<skill>/cache",
   "cookie": ""
@@ -187,7 +195,8 @@ video_transcriber.clear_cache()
 | `asr_api_key` | 云端 key（也可用环境变量 `ASR_API_KEY`；兼容旧字段 `siliconflow_api_key` / `SILICONFLOW_API_KEY`） |
 | `asr_model` | 供应商支持的转写模型名（默认 SenseVoiceSmall，换火山方舟填豆包语音模型） |
 | `asr_verbose_json` | `true` 时请求 verbose_json 拿句级时间戳（OpenAI 兼容供应商） |
-| `model_root` | 模型根目录（可指向**别处已下载的模型**，如 `D:\Desktop_Archive\AI-VedioToText\model`，跳过 1.1GB 下载） |
+| `asr_max_minutes` | 云端后端的时长上限（多数供应商 ≤60 分钟；0 = 不限），超限在发请求前报错 |
+| `model_root` | 模型根目录（可指向**别处已下载的模型**，跳过 1.1GB 下载；也可用 `AVTT_MODEL_ROOT` 环境变量） |
 | `cache_dir` | 缓存目录 |
 | `cookie` | B 站 cookie（可选，登录态可拉大会员） |
 

@@ -21,7 +21,7 @@ metadata:
 - 用户给本地视频/音频路径（mp4, mkv, mp3, wav, m4a 等），要文字稿
 - 混合文本里塞了个视频链接 + 转写/总结意图
 
-**NOT for**：纯图片 OCR、PDF 文字、纯字幕文件翻译、YouTube（暂未适配）
+**NOT for**：纯图片 OCR、PDF 文字、纯字幕文件翻译。YouTube 走 yt-dlp 通道（需装 yt-dlp，且通常需代理）。
 
 ## Setup（新用户一条命令完成，三种路径按需选择）
 
@@ -119,19 +119,40 @@ B 站下载已纯标准库化（urllib），直连失败自动降级 **yt-dlp** 
   "status": "success",
   "type": "bilibili",
   "title": "视频标题",
-  "transcription": "全文（带标点）",
-  "transcription_path": "<cache>/text/视频标题.txt",
-  "segments": [{"start": 0.0, "end": 4.2, "text": "第一句..."}, ...],
+  "transcription": "前 1200 字（长文本自动截断）",
+  "transcription_chars": 8642,
+  "transcription_path": "<cache>/text/ab12cd34-视频标题.txt",
+  "result_path": "<cache>/text/<key>.json",
+  "segments_count": 214,
   "duration": 930.5,
   "bv_id": "BV1xx411c7mD",
   "url": "https://...",
+  "cached": true,
+  "truncated": true,
+  "hint": "全文 8642 字，此处只返回前 1200 字；完整文本见 transcription_path，或传 include_transcript=True",
   "_skill": {"name": "video-transcriber", "version": "3.0.0"}
 }
 ```
 
+**返回体按需裁剪（对智能体很关键）**：1 小时视频约 1.5–2 万字，全文 + 全量 segments 会直接吃光对话上下文。默认行为与开关：
+
+| 参数 | 默认 | 说明 |
+|------|------|------|
+| `include_transcript` | `false` | 文本超过 `max_chars` 时只返回预览；`true` 返回全文 |
+| `include_segments` | `false` | 句级时间戳数组默认不返回，只给 `segments_count` |
+| `max_chars` | `1200` | 预览长度 |
+
+```python
+video_transcriber.run("BV1xx411c7mD")                                  # 预览 + 路径
+video_transcriber.run("BV1xx411c7mD", include_transcript=True)         # 全文
+video_transcriber.run("BV1xx411c7mD", include_transcript=True, include_segments=True)
+```
+
+**缓存命中**：key 由来源决定（B 站 `bv:<BV号>`、抖音 `douyin:<url>`、本地 `path:<绝对路径>`、通用 `url:<链接>`），同一输入再次调用直接返回缓存结果并带 `"cached": true`，不重复下载/转写。清缓存用 `--clear-cache`。
+
 ## Configuration
 
-默认 `config.json`（首次运行自动生成，`model_root` 可指向任意已有模型目录复用）：
+默认 `config.json`（首次运行不写文件，`python setup.py` 才会生成；缺失时按内置默认值运行，`model_root` 可指向任意已有模型目录复用）：
 
 ```json
 {
@@ -140,13 +161,20 @@ B 站下载已纯标准库化（urllib），直连失败自动降级 **yt-dlp** 
   "device": "auto",
   "auto_download": true,
   "asr_backend": "auto",
-  "siliconflow_api_key": "",
-  "siliconflow_model": "FunAudioLLM/SenseVoiceSmall",
+  "asr_provider": "siliconflow",
+  "asr_base_url": "",
+  "asr_api_key": "",
+  "asr_model": "FunAudioLLM/SenseVoiceSmall",
+  "asr_verbose_json": false,
+  "asr_max_minutes": 60,
   "model_root": "<skill>/model",
   "cache_dir": "<skill>/cache",
   "cookie": ""
 }
 ```
+
+- `asr_max_minutes`：云端后端的时长上限（多数供应商 ≤60 分钟），与本地 `max_duration_minutes` 分开，超限在调用 API 前就报错。
+- `cookie`：仅影响 B 站/抖音/yt-dlp 的登录态，不用于 ASR。
 
 **复用已有模型**：把 `model_root` 改成已有 Paraformer 三件套的根目录即可，跳过 1.1GB 下载：
 

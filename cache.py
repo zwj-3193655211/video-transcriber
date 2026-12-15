@@ -1,9 +1,20 @@
 """
-缓存管理 - 音频（m4a / wav）和转写文本（txt）
+缓存管理 - 按稳定 key 缓存音频与转写结果
+
+key 由来源决定（B 站 BV 号 / 抖音 aweme_id / 本地路径或 URL 的 md5），
+同一输入重复调用直接命中，不再重复下载或重复转写。
+
+目录结构：
+    <cache>/audio/<key>.m4a        下载/提取出的音频
+    <cache>/text/<key>.json        结构化结果（标题、全文、segments、时长、来源）
+    <cache>/text/<短key>-<标题>.txt 人类可读的纯文本
 """
+import hashlib
+import json
 import re
+import time
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 
 class CacheManager:
@@ -14,17 +25,62 @@ class CacheManager:
         self.audio_dir.mkdir(parents=True, exist_ok=True)
         self.text_dir.mkdir(parents=True, exist_ok=True)
 
+    # ---------- key ----------
+
+    @staticmethod
+    def key(scope: str) -> str:
+        """把任意来源标识压成稳定 key（B 站传 bv:<id>，本地传 path:<resolve>）"""
+        return hashlib.md5((scope or "").encode("utf-8")).hexdigest()
+
+    # ---------- 音频 ----------
+
     def audio_path(self, key: str, suffix: str = ".m4a") -> Path:
         return self.audio_dir / f"{key}{suffix}"
 
-    def text_path(self, title: str) -> Path:
-        safe = re.sub(r'[\\/:*?"<>|]', '_', title).strip() or "untitled"
-        return self.text_dir / f"{safe}.txt"
+    def has_audio(self, key: str, suffix: str = ".m4a") -> bool:
+        p = self.audio_path(key, suffix)
+        return p.exists() and p.stat().st_size > 0
 
-    def save_text(self, title: str, text: str) -> Path:
-        path = self.text_path(title)
-        path.write_text(text, encoding="utf-8")
-        return path
+    # ---------- 结果 ----------
+
+    @staticmethod
+    def _safe_title(title: str) -> str:
+        safe = re.sub(r'[\\/:*?"<>|]', "_", title or "").strip()
+        return (safe[:60] or "untitled")
+
+    def text_path(self, key: str, title: str = "") -> Path:
+        return self.text_dir / f"{key[:8]}-{self._safe_title(title)}.txt"
+
+    def result_path(self, key: str) -> Path:
+        return self.text_dir / f"{key}.json"
+
+    def save_result(self, key: str, payload: Dict[str, Any]) -> Dict[str, str]:
+        """写入 <key>.json（结构化）+ 人类可读 txt，返回两个路径"""
+        record = dict(payload)
+        record["cache_key"] = key
+        record["saved_at"] = int(time.time())
+        txt_path = self.text_path(key, payload.get("title", ""))
+        txt_path.write_text(payload.get("transcription", ""), encoding="utf-8")
+        record["transcription_path"] = str(txt_path)
+        self.result_path(key).write_text(
+            json.dumps(record, ensure_ascii=False), encoding="utf-8"
+        )
+        return {"result": str(self.result_path(key)), "text": str(txt_path)}
+
+    def load_result(self, key: str) -> Optional[Dict[str, Any]]:
+        """命中则返回完整结果（含 transcription / segments），否则 None"""
+        p = self.result_path(key)
+        if not p.exists():
+            return None
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if not data.get("transcription"):
+            return None
+        return data
+
+    # ---------- 维护 ----------
 
     def clear_all(self) -> Dict[str, Any]:
         cleared = 0

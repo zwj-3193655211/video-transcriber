@@ -24,9 +24,10 @@ set "SCRIPT_DIR=%~dp0"
 set "SCRIPT=%SCRIPT_DIR%video_transcriber.py"
 set "SETUP=%SCRIPT_DIR%setup.py"
 
-REM ---- 1. custom avtt path (edit if yours differs) ----
-set "AVTT_PY=D:\tools\Anaconda3\envs\avtt\python.exe"
-if exist "%AVTT_PY%" goto :use_avtt
+REM ---- 1. explicit interpreter via env var AVTT_PYTHON (optional) ----
+REM     set AVTT_PYTHON=C:\path\to\envs\avtt\python.exe   before calling run.bat
+if defined AVTT_PYTHON set "AVTT_PY=%AVTT_PYTHON%"
+if defined AVTT_PY if exist "%AVTT_PY%" goto :use_avtt
 
 REM ---- 2. auto-scan conda envs for one named avtt ----
 where conda >nul 2>&1

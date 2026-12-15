@@ -13,7 +13,9 @@
 import json
 import os
 import re
+import shutil
 import sys
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 from urllib.parse import parse_qs, urlparse
@@ -69,6 +71,17 @@ def _safe_filename(name: str) -> str:
     return re.sub(r'[\\/:*?"<>|#]+', "-", stem).strip(" .-") or "douyin-video"
 
 
+def _resolve_final_url(url: str, log: Callable[[str], None]) -> str:
+    """跟随重定向拿到最终 URL（短链 → 视频页），失败时原样返回"""
+    try:
+        req = Request(url, headers=H5_HEADERS)
+        with urlopen(req, timeout=20, context=_ctx()) as resp:
+            return resp.geturl() or url
+    except Exception as e:
+        log(f"⚠️ 短链解析失败：{e}")
+        return url
+
+
 def _download_binary(url: str, output_path: str, headers: dict,
                      log: Callable[[str], None]) -> bool:
     """分块流式下载（纯标准库）"""
@@ -94,11 +107,11 @@ def _download_binary(url: str, output_path: str, headers: dict,
 def _extract_audio(video_path: str, audio_path: str,
                    log: Callable[[str], None]) -> bool:
     """ffmpeg 提取音频（m4a AAC）"""
-    import shutil
     import subprocess
-    ff = shutil.which("ffmpeg")
+    from local_media import find_ffmpeg
+    ff = find_ffmpeg()
     if not ff:
-        log("❌ 未找到 ffmpeg")
+        log("❌ 未找到 ffmpeg（可设 FFMPEG_PATH 或装到 PATH）")
         return False
     try:
         cmd = [ff, "-y", "-i", video_path, "-vn", "-acodec", "aac",
@@ -199,9 +212,10 @@ def _cookie_from_selenium(aweme_id: str,
         log("ℹ️ 未安装 selenium，跳过浏览器方案（pip install selenium）")
         return ""
 
-    driver_path = os.environ.get("EDGE_DRIVER", "")
-    candidates = [driver_path, r"D:\tools\chromedriver\msedgedriver.exe",
-                  r"D:\tools\chromedriver\chromedriver.exe", "msedgedriver", "chromedriver"]
+    import shutil
+    driver_path = os.environ.get("EDGE_DRIVER", "") or os.environ.get("CHROMEDRIVER", "")
+    candidates = [driver_path, shutil.which("msedgedriver"), shutil.which("chromedriver"),
+                  "msedgedriver", "chromedriver"]
     driver = None
     for cand in candidates:
         if not cand:
@@ -269,11 +283,13 @@ def download_via_ytdlp(url: str, output_dir: str,
             return None
 
     os.makedirs(output_dir, exist_ok=True)
+    tmp_dir = os.path.join(output_dir, f".ytdlp-{uuid.uuid4().hex[:8]}")
+    os.makedirs(tmp_dir, exist_ok=True)
     cmd = cmd_prefix + [
         "--no-playlist",
         "-f", "ba/b",
         "-x", "--audio-format", "m4a",
-        "-o", os.path.join(output_dir, "%(title)s.%(ext)s"),
+        "-o", os.path.join(tmp_dir, "%(title)s.%(ext)s"),
     ]
     if custom_cookie:
         cmd += ["--add-header", f"Cookie: {custom_cookie}"]
@@ -290,14 +306,19 @@ def download_via_ytdlp(url: str, output_dir: str,
         return None
 
     exts = (".m4a", ".mp3", ".webm", ".aac")
-    files = [f for f in Path(output_dir).iterdir()
+    files = [f for f in Path(tmp_dir).iterdir()
              if f.is_file() and f.suffix.lower() in exts]
     if not files:
         log("yt-dlp 未产出音频文件")
         return None
-    latest = max(files, key=lambda f: f.stat().st_mtime)
-    log(f"✅ 音频已下载：{latest.name}")
-    return {"title": latest.stem, "audio_path": str(latest), "url": url}
+    src = max(files, key=lambda f: f.stat().st_size)
+    target = Path(output_dir) / src.name
+    if target.exists():
+        target.unlink()
+    shutil.move(str(src), str(target))
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+    log(f"✅ 音频已下载：{target.name}")
+    return {"title": target.stem, "audio_path": str(target), "url": url}
 
 
 # ==================== 对外接口 ====================
@@ -325,11 +346,7 @@ def download_douyin(url: str, output_dir: str,
     if custom_cookie:
         log("使用手动 cookie 调 web detail API...")
         if not aweme_id:
-            try:
-                _ = _http_get(url, H5_HEADERS, timeout=20)
-            except Exception:
-                pass
-            # 短链重定向拿 aweme_id（urlopen 已跟随）
+            aweme_id = _resolve_aweme_id(_resolve_final_url(url, log))
         if aweme_id:
             info = _fetch_api(aweme_id, custom_cookie, log)
 
@@ -342,7 +359,7 @@ def download_douyin(url: str, output_dir: str,
     # L2 Selenium → API
     if not info:
         if not aweme_id:
-            aweme_id = _resolve_aweme_id(url)
+            aweme_id = _resolve_aweme_id(_resolve_final_url(url, log))
         if aweme_id:
             ck = _cookie_from_selenium(aweme_id, log)
             if ck:
@@ -372,12 +389,9 @@ def download_douyin(url: str, output_dir: str,
         return None
     log(f"✅ 视频已下载：{os.path.getsize(tmp_video) / 1024 / 1024:.1f} MB")
 
-    # 抽音频
-    audio_path = os.path.join(output_dir, f"{title}.m4a")
-    counter = 1
-    while os.path.exists(audio_path):
-        audio_path = os.path.join(output_dir, f"{title}_{counter}.m4a")
-        counter += 1
+    # 抽音频（用 aweme_id 做文件名，重复转写不会产生 _1/_2 副本）
+    stem = info["aweme_id"] if info.get("aweme_id") not in ("", "unknown") else title
+    audio_path = os.path.join(output_dir, f"{stem}.m4a")
     if not _extract_audio(tmp_video, audio_path, log):
         return None
     os.remove(tmp_video)

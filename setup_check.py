@@ -9,6 +9,7 @@
   python setup_check.py                     # 一键安装（复用 AI-VedioToText 模型）
   python setup_check.py --model-root <path> # 指定模型目录
 """
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -21,8 +22,9 @@ if sys.platform == "win32":
         pass
 
 SKILL_DIR = Path(__file__).parent.resolve()
-# avtt 用户已有的模型目录（AI-VedioToText 项目）
-AI_VEDIO_MODEL = Path(r"D:\Desktop_Archive\AI-VedioToText\model")
+# 可通过环境变量 AVTT_MODEL_ROOT 指定可复用的模型目录；
+# 未设置时回退到历史默认位置（存在才复用），否则下载到 skill/model
+AI_VEDIO_MODEL = Path(os.environ.get("AVTT_MODEL_ROOT") or r"D:\Desktop_Archive\AI-VedioToText\model")
 SKILL_MODEL = SKILL_DIR / "model"
 
 

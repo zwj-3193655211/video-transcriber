@@ -23,7 +23,6 @@ CLI：
 """
 import argparse
 import asyncio
-import hashlib
 import json
 import re
 import subprocess
@@ -54,10 +53,6 @@ __skill__: Dict[str, Any] = {
 
 
 # ==================== 输入识别 ====================
-
-def _hash_key(s: str) -> str:
-    return hashlib.md5(s.encode("utf-8")).hexdigest()
-
 
 def identify_input(text: str) -> Dict[str, Any]:
     """识别：B 站 / 本地视频 / 本地音频 / 未知"""
@@ -92,13 +87,30 @@ async def _transcribe_audio(
     duration: float,
     cfg: Dict[str, Any],
     cache: CacheManager,
+    cache_key: str,
 ) -> Dict[str, Any]:
-    """统一：解析 ASR 后端 →（本地：转 WAV + 确保模型）→ 识别 → 存文本"""
+    """统一：命中缓存直接返回 → 解析 ASR 后端 →（本地：转 WAV + 确保模型）→ 识别 → 存结果"""
+    cached = cache.load_result(cache_key)
+    if cached:
+        cached["cached"] = True
+        return cached
+
     # 1. 解析后端（模型缺失且无 key 时给出两条方案）
     try:
         backend = asr_backend.resolve(cfg)
     except asr_backend.AsrConfigError as e:
         return {"status": "error", "error": "asr_unavailable", "message": str(e)}
+
+    # 云端另有时长上限（多数供应商 ≤60 分钟），在发请求前拦掉
+    if backend == "cloud":
+        cap = float(cfg.get("asr_max_minutes", 60) or 0) * 60
+        if cap > 0 and duration and duration > cap:
+            return {
+                "status": "error",
+                "error": "duration_exceeded",
+                "message": (f"音频 {duration / 60:.1f} 分钟超过云端上限 {cap / 60:.0f} 分钟"
+                            "（asr_max_minutes），请改用本地 ASR 或先切段"),
+            }
 
     # 2. 本地后端：转 16kHz mono WAV + 确保模型就绪（skill 规范：首次自动下载）
     if backend == "local":
@@ -129,29 +141,41 @@ async def _transcribe_audio(
         # 云端：直接用音频文件（m4a/mp3/wav 均可）
         input_path = str(audio_path)
 
-    # 3. 识别（FunASR / SiliconFlow 都是阻塞调用，放到线程池）
-    loop = asyncio.get_event_loop()
+    # 3. 识别（FunASR / 云端调用都是阻塞的，放到线程池）
+    loop = asyncio.get_running_loop()
     result = await loop.run_in_executor(None, asr_backend.transcribe, input_path, cfg)
 
-    # 4. 存文本
-    text = result["text"]
-    txt_path = cache.save_text(title, text)
-
-    return {
+    # 4. 存结果（key 级：同输入再调用直接命中，不重复下载/转写）
+    payload: Dict[str, Any] = {
         "status": "success",
         "type": src_type,
         "title": title,
-        "transcription": text,
-        "transcription_path": str(txt_path),
-        "segments": result["segments"],
-        "duration": round(duration or result["duration"], 2),
+        "transcription": result["text"],
+        "segments": result.get("segments", []),
+        "duration": round(duration or result.get("duration") or 0.0, 2),
+        "asr_backend": backend,
         **meta,
     }
+    # 缓存写失败不应丢掉已经拿到的转写结果
+    try:
+        paths = cache.save_result(cache_key, payload)
+        payload["transcription_path"] = paths["text"]
+        payload["result_path"] = paths["result"]
+    except OSError as e:
+        payload["cache_warning"] = f"结果未能写入缓存（目录不可写？）：{e}"
+    return payload
 
 
 async def _analyze_bilibili(url: str, cfg: Dict[str, Any], cache: CacheManager) -> Dict[str, Any]:
+    bv = bilibili.extract_bv(url) or url
+    cache_key = cache.key(f"bilibili:{bv}")
+    hit = cache.load_result(cache_key)
+    if hit:
+        hit["cached"] = True
+        return hit
+
     custom_cookie = cfg.get("cookie", "")
-    info = bilibili.get_audio(url, str(cache.audio_dir), custom_cookie=custom_cookie)
+    info = bilibili.get_audio(url, str(cache.audio_dir), custom_cookie=custom_cookie, audio_key=bv)
     if not info:
         return {"status": "error", "error": "fetch_failed",
                 "message": "无法获取 B 站视频或下载音频"}
@@ -168,12 +192,18 @@ async def _analyze_bilibili(url: str, cfg: Dict[str, Any], cache: CacheManager) 
         src_type="bilibili",
         meta={"bv_id": info["bv_id"], "url": url},
         duration=duration,
-        cfg=cfg, cache=cache,
+        cfg=cfg, cache=cache, cache_key=cache_key,
     )
 
 
 async def _analyze_douyin(url: str, cfg: Dict[str, Any], cache: CacheManager) -> Dict[str, Any]:
     """抖音：下载音频（H5 → 浏览器 cookie → API 多级）→ 转写"""
+    cache_key = cache.key(f"douyin:{url}")
+    hit = cache.load_result(cache_key)
+    if hit:
+        hit["cached"] = True
+        return hit
+
     info = douyin.download_douyin(
         url, str(cache.audio_dir),
         log=lambda msg: print(msg),
@@ -195,12 +225,18 @@ async def _analyze_douyin(url: str, cfg: Dict[str, Any], cache: CacheManager) ->
         src_type="douyin",
         meta={"aweme_id": info["aweme_id"], "url": url},
         duration=duration,
-        cfg=cfg, cache=cache,
+        cfg=cfg, cache=cache, cache_key=cache_key,
     )
 
 
 async def _analyze_generic_url(url: str, cfg: Dict[str, Any], cache: CacheManager) -> Dict[str, Any]:
     """通用平台（YouTube/AcFun/微博等）：yt-dlp 下载音频 → 转写"""
+    cache_key = cache.key(f"url:{url}")
+    hit = cache.load_result(cache_key)
+    if hit:
+        hit["cached"] = True
+        return hit
+
     info = douyin.download_via_ytdlp(
         url, str(cache.audio_dir),
         log=lambda msg: print(msg),
@@ -222,15 +258,20 @@ async def _analyze_generic_url(url: str, cfg: Dict[str, Any], cache: CacheManage
         src_type="generic",
         meta={"url": url},
         duration=duration,
-        cfg=cfg, cache=cache,
+        cfg=cfg, cache=cache, cache_key=cache_key,
     )
 
 
 async def _analyze_local_video(path: str, cfg: Dict[str, Any], cache: CacheManager) -> Dict[str, Any]:
     p = Path(path).resolve()
     title = p.stem
-    cache_key = _hash_key(str(p))
-    audio_path = cache.audio_dir / f"{cache_key}.m4a"
+    cache_key = cache.key(f"path:{p}")
+    hit = cache.load_result(cache_key)
+    if hit:
+        hit["cached"] = True
+        return hit
+
+    audio_path = cache.audio_path(cache_key, ".m4a")
 
     if not audio_path.exists():
         ok = local_media.extract_audio(path, str(audio_path))
@@ -250,12 +291,18 @@ async def _analyze_local_video(path: str, cfg: Dict[str, Any], cache: CacheManag
         src_type="local_video",
         meta={"path": str(p)},
         duration=duration,
-        cfg=cfg, cache=cache,
+        cfg=cfg, cache=cache, cache_key=cache_key,
     )
 
 
 async def _analyze_local_audio(path: str, cfg: Dict[str, Any], cache: CacheManager) -> Dict[str, Any]:
     p = Path(path).resolve()
+    cache_key = cache.key(f"path:{p}")
+    hit = cache.load_result(cache_key)
+    if hit:
+        hit["cached"] = True
+        return hit
+
     duration = local_media.probe_duration(str(p))
     max_dur = cfg["max_duration_minutes"] * 60
     if max_dur > 0 and duration > max_dur:
@@ -268,21 +315,31 @@ async def _analyze_local_audio(path: str, cfg: Dict[str, Any], cache: CacheManag
         src_type="local_audio",
         meta={"path": str(p)},
         duration=duration,
-        cfg=cfg, cache=cache,
+        cfg=cfg, cache=cache, cache_key=cache_key,
     )
 
 
 # ==================== Skill 公开接口 ====================
 
-def run(input_text: str, **kwargs) -> Dict[str, Any]:
+def run(
+    input_text: str,
+    include_transcript: bool = False,
+    include_segments: bool = False,
+    max_chars: int = 1200,
+    **kwargs,
+) -> Dict[str, Any]:
     """
     Skill 主入口。
-    
+
     Args:
-        input_text: B 站链接 / BV 号 / b23.tv 短链 / 本地音视频路径
-        **kwargs: 预留（暂未使用）
+        input_text: B 站链接 / BV 号 / b23.tv 短链 / 抖音链接 / 本地音视频路径
+        include_transcript: True 返回完整转写全文；False 时长文本只返回前 max_chars 字
+        include_segments: True 返回句级时间戳数组（长视频会很占上下文）
+        max_chars: 截断长度，默认 1200 字
+        **kwargs: 预留
     Returns:
-        {"status": "success"|"error", "transcription": ..., "segments": ..., ...}
+        {"status": "success"|"error", "transcription": ..., "transcription_path": ..., ...}
+        超长文本会置 truncated=true，全文见 transcription_path
     """
     if not input_text or not input_text.strip():
         return {"status": "error", "error": "invalid_input",
@@ -331,7 +388,33 @@ def run(input_text: str, **kwargs) -> Dict[str, Any]:
     except Exception as e:
         return {"status": "error", "error": "execution_failed", "message": str(e)}
 
+    result = _shape_output(result, include_transcript, include_segments, max_chars)
     result["_skill"] = {"name": __skill__["name"], "version": __skill__["version"]}
+    return result
+
+
+def _shape_output(
+    result: Dict[str, Any],
+    include_transcript: bool,
+    include_segments: bool,
+    max_chars: int,
+) -> Dict[str, Any]:
+    """按需裁剪返回体：长视频全文会吃光模型上下文，默认只给预览 + 文件路径"""
+    if result.get("status") != "success":
+        return result
+    if not include_segments and result.get("segments"):
+        result["segments_count"] = len(result["segments"])
+        result.pop("segments", None)
+    text = result.get("transcription") or ""
+    result["transcription_chars"] = len(text)
+    if include_transcript or len(text) <= max_chars:
+        return result
+    result["transcription"] = text[:max_chars]
+    result["truncated"] = True
+    result["hint"] = (
+        f"全文 {len(text)} 字，此处只返回前 {max_chars} 字；"
+        "完整文本见 transcription_path，或传 include_transcript=True"
+    )
     return result
 
 

@@ -24,6 +24,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "asr_api_key": "",            # 云端 API key（也可用环境变量 ASR_API_KEY；兼容旧字段 siliconflow_api_key）
     "asr_model": "FunAudioLLM/SenseVoiceSmall",  # 任选供应商支持的转写模型
     "asr_verbose_json": False,     # true: 请求 verbose_json 拿句级时间戳（OpenAI 兼容供应商）
+    "asr_max_minutes": 60,        # 云端后端的时长上限（多数供应商 ≤60 分钟；0 = 不限）
     "siliconflow_api_key": "",    # 旧字段（仍兼容，推荐改用 asr_api_key）
     "siliconflow_model": "",      # 旧字段（仍兼容，推荐改用 asr_model）
     "model_root": str(DEFAULT_MODEL_DIR),

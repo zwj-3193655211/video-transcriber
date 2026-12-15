@@ -123,6 +123,7 @@ def write_config(model_root: Path) -> Path:
         or os.environ.get("SILICONFLOW_API_KEY", ""),
         "asr_model": "FunAudioLLM/SenseVoiceSmall",
         "asr_verbose_json": False,
+        "asr_max_minutes": 60,
         "model_root": str(model_root),
         "cache_dir": str(SKILL_DIR / "cache"),
         "cookie": "",
@@ -140,6 +141,8 @@ def main() -> int:
                    help=f"模型根目录（默认下载到 {DEFAULT_MODEL_DIR}；可指向已有模型目录跳过下载）")
     p.add_argument("--no-download", action="store_true", help="跳过模型下载")
     p.add_argument("--check", action="store_true", help="仅检查环境，不写配置")
+    # run.bat 会把 --setup 原样透传过来；接受并无视，避免 unrecognized arguments 报错
+    p.add_argument("--setup", action="store_true", help=argparse.SUPPRESS)
     args = p.parse_args()
 
     print("=" * 60)

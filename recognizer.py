@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from config import load_config
 
 _lock = threading.Lock()
+_gen_lock = threading.Lock()  # funasr model.generate 非线程安全，串行化调用
 _model = None
 _model_root_signature: Optional[str] = None
 
@@ -116,6 +117,32 @@ def _build_segments(text: str, ts: List[List[float]]) -> List[Dict[str, Any]]:
         return []
 
 
+def _segments_from_sentence_info(result) -> List[Dict[str, Any]]:
+    """优先取 FunASR 的 sentence_info（毫秒）→ 句级 segments，避免字符比例近似"""
+    if not result:
+        return []
+    info = result[0].get("sentence_info")
+    if not isinstance(info, list):
+        return []
+    out: List[Dict[str, Any]] = []
+    for s in info:
+        if not isinstance(s, dict):
+            continue
+        text = (s.get("text") or "").strip()
+        start, end = s.get("start"), s.get("end")
+        if not text or start is None or end is None:
+            continue
+        try:
+            out.append({
+                "start": round(float(start) / 1000.0, 2),
+                "end": round(float(end) / 1000.0, 2),
+                "text": text,
+            })
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
 def transcribe(audio_path: str, cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """
     转写音频 → {"text": str, "segments": [{start, end, text}], "duration": float}
@@ -126,23 +153,31 @@ def transcribe(audio_path: str, cfg: Optional[Dict[str, Any]] = None) -> Dict[st
         raise FileNotFoundError(f"音频不存在：{audio_path}")
 
     model = _get_model(cfg)
-    result = model.generate(
-        input=audio_path,
-        cache={},
-        batch_size_s=60,
-        pred_timestamp=True,
+    gen_kwargs: Dict[str, Any] = dict(
+        input=audio_path, cache={}, batch_size_s=60, pred_timestamp=True,
     )
+    if cfg.get("use_punc", True):
+        # 有标点模型时直接要句级时间戳，避免按字符比例近似导致长音频漂移
+        gen_kwargs["sentence_timestamp"] = True
+    with _gen_lock:
+        try:
+            result = model.generate(**gen_kwargs)
+        except TypeError:
+            # 旧版 funasr 不认识 sentence_timestamp，退回字级时间戳 + 比例切句
+            gen_kwargs.pop("sentence_timestamp", None)
+            result = model.generate(**gen_kwargs)
 
     raw = (result[0].get("text", "") if result else "") or ""
     text = re.sub(r"<\|[^|]+\|>", "", raw).strip()
     text = re.sub(r"\s+", " ", text).strip()
 
-    ts = result[0].get("timestamp") if result else None
-    segments: List[Dict[str, Any]] = []
-    if ts and isinstance(ts, list) and all(
-        isinstance(x, (list, tuple)) and len(x) == 2 for x in ts
-    ):
-        segments = _build_segments(text, ts)
+    segments: List[Dict[str, Any]] = _segments_from_sentence_info(result)
+    if not segments:
+        ts = result[0].get("timestamp") if result else None
+        if ts and isinstance(ts, list) and all(
+            isinstance(x, (list, tuple)) and len(x) == 2 for x in ts
+        ):
+            segments = _build_segments(text, ts)
 
     duration = segments[-1]["end"] if segments else 0.0
     return {"text": text, "segments": segments, "duration": duration}

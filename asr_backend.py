@@ -63,15 +63,9 @@ def api_key(cfg: Dict[str, Any]) -> str:
 
 
 def _provider(cfg: Dict[str, Any]) -> str:
-    """解析供应商：asr_provider，兼容旧值 asr_backend=siliconflow"""
+    """解析供应商：asr_provider，缺省回落 siliconflow（兼容旧值 asr_backend=siliconflow/cloud/sensevoice）"""
     provider = (cfg.get("asr_provider") or "").strip().lower()
-    if not provider:
-        backend_legacy = (cfg.get("asr_backend") or "auto").lower()
-        if backend_legacy in ("siliconflow", "cloud", "sensevoice"):
-            provider = "siliconflow" if backend_legacy == "siliconflow" else "siliconflow"
-        else:
-            provider = "siliconflow"
-    return provider
+    return provider or "siliconflow"
 
 
 def resolve(cfg: Dict[str, Any]) -> str:
@@ -140,6 +134,18 @@ def _check_file_limits(audio_path: str) -> None:
         )
 
 
+_AUDIO_MIME = {
+    ".wav": "audio/wav", ".mp3": "audio/mpeg", ".m4a": "audio/mp4",
+    ".mp4": "audio/mp4", ".aac": "audio/aac", ".flac": "audio/flac",
+    ".ogg": "audio/ogg", ".webm": "audio/webm", ".wma": "audio/x-ms-wma",
+}
+
+
+def _audio_mime(audio_path: str) -> str:
+    """按后缀给 Content-Type：部分供应商会校验，固定 audio/mpeg 传 wav 可能 400"""
+    return _AUDIO_MIME.get(Path(audio_path).suffix.lower(), "application/octet-stream")
+
+
 def _parse_segments(data: Dict[str, Any]) -> List[Dict[str, Any]]:
     """从 verbose_json 响应解析句级时间戳（OpenAI 兼容格式：segments[].start/end/text）"""
     segments: List[Dict[str, Any]] = []
@@ -170,7 +176,7 @@ def transcribe_siliconflow(audio_path: str, cfg: Dict[str, Any]) -> Dict[str, An
         fields={"model": model},
         file_field="file",
         file_path=audio_path,
-        file_content_type="audio/mpeg",
+        file_content_type=_audio_mime(audio_path),
     )
     data = _post_json(SILICONFLOW_URL, body, content_type, key, "SiliconFlow")
 
@@ -212,7 +218,7 @@ def transcribe_openai_compatible(audio_path: str, cfg: Dict[str, Any]) -> Dict[s
         fields=fields,
         file_field="file",
         file_path=audio_path,
-        file_content_type="audio/mpeg",
+        file_content_type=_audio_mime(audio_path),
     )
     url = f"{base_url}/audio/transcriptions"
     data = _post_json(url, body, content_type, key, base_url)

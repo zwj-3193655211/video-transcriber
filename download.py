@@ -33,8 +33,6 @@ if sys.platform == "win32":
     except Exception:
         pass
 
-from modelscope import snapshot_download
-
 DEFAULT_MODEL_ROOT = Path(__file__).parent / "model"
 
 # (显示名, ModelScope ID, 父目录, 模型目录名)
@@ -86,6 +84,14 @@ def download_one(name: str, model_id: str, model_dir: Path, force: bool = False)
     if model_ready(model_dir) and not force:
         check_one(name, model_dir)
         return True
+    # 延迟导入：纯云端用户没装 modelscope 时，只跑 --check 不应崩溃
+    try:
+        from modelscope import snapshot_download
+    except ImportError:
+        print("❌ 缺少 modelscope，无法下载模型。两条路：")
+        print("   1) pip install modelscope 后重试")
+        print("   2) 改用云端 ASR：设置环境变量 ASR_API_KEY，跳过本地模型")
+        return False
     print(f"\n⏳ 正在下载 {name} ...")
     print(f"   模型 ID: {model_id}")
     # 断点续传式重试（modelscope 支持本地续传）

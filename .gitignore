@@ -47,9 +47,8 @@ cache/
 config.json
 
 # Test files
-test_*.py
-*-test.py
-*-test/
+# 本地临时脚本（正式测试放 tests/，必须能提交）
+tmp_*.py
 
 # OS files
 .DS_Store
@@ -65,4 +64,5 @@ Thumbs.db
 
 # Windows
 *.exe
-!ffmpeg.exe  # Keep ffmpeg.exe in repo
+# gitignore 不支持行内注释，例外必须单独一行
+!ffmpeg.exe
